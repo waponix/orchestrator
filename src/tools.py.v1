@@ -1,0 +1,954 @@
+from __future__ import annotations
+from rich.console import Console
+from rich.markdown import Markdown
+
+import json
+import os
+import shutil
+import subprocess
+import fnmatch
+import difflib
+import re
+from datetime import datetime
+from pathlib import Path
+
+console = Console()
+
+from constants import (
+    WORKSPACE
+)
+
+from typing import Any, Callable, Dict, List, Tuple, Union
+
+try:
+    from tree_sitter_languages import get_parser
+except ImportError:  # pragma: no cover - optional dependency
+    get_parser = None  # type: ignore
+
+LOG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "log"))
+LOG_FILE = os.path.join(LOG_DIR, "tool_errors.log")
+
+TREE_SITTER_LANG_BY_EXT = {
+    ".php": "php",
+    ".phtml": "php",
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".css": "css",
+    ".scss": "css",
+    ".html": "html",
+    ".htm": "html",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".md": "markdown",
+    ".markdown": "markdown",
+}
+
+def log_tool_error(tool_name: str, message: str) -> None:
+    """Persist tool errors for later debugging."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        timestamp = datetime.utcnow().isoformat()
+        with open(LOG_FILE, "a", encoding="utf-8") as log_file:
+            log_file.write(f"[{timestamp}] {tool_name}: {message}\n")
+    except Exception:
+        # Avoid cascading failures if logging cannot be completed.
+        pass
+
+# ---- Workflow orchestration tools ----
+
+OBJECTIVES: List[Dict[str, Any]] = [
+    {
+        "description": "CURRENT OBJECTIVE: Restate the user’s question into a clearly defined technical task that specifies the intended action, scope, and expected outcome.",
+        "guide_response": None,
+    },
+    {
+        "description": "CURRENT OBJECTIVE: Examinine the workspace directory structure by using only the list_dir tool, create a technical plan composed of concrete, actionable steps required to fulfill the task.",
+        "guide_response": None,
+    },
+    {
+        "description": "CURRENT OBJECTIVE: Proceed with the plan and navigate the workspace to gather evidence to fullfil the task. At this point, you are RECOMMENDED to use parse_code tool to quickly get a structured view of the codebase. When in doubt, call the read_lines tool to get a quick preview of the relevant lines of code.",
+        "guide_response": None,
+    },
+    {
+        "description": "CURRENT OBJECTIVE: Summarize the findings and present a clear, concise final answer to the user, including relevant code snippets and file paths as supporting evidence.",
+        "guide_response": None,
+    },
+]
+
+
+def get_objectives() -> List[Dict[str, Any]]:
+    """Return the configured objective list."""
+    return [obj.copy() for obj in OBJECTIVES]
+
+
+def current_objective(index: int, total: int | None = None) -> str:
+    """
+    Provide contextual information about the current workflow objective.
+    """
+    normalized_total = total or len(OBJECTIVES)
+    label = f"Current objective ({index}/{normalized_total})"
+    console.print(Markdown(f"> .....Planning my next move"))
+
+    if index < 1 or index > len(OBJECTIVES):
+        return f"(objective #{index} is not defined)"
+
+    objective = OBJECTIVES[index - 1]
+    description = (objective.get("description") or "").strip()
+    print(description)
+    return description or "(objective description unavailable)"
+
+# ---- Tool implementations ----
+
+def list_dir(purpose_for_calling: str, rel_path: str = ".") -> str:
+    """List files and folders in a directory (non-recursive)."""
+
+
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Exploring `" + target_path + "` " + purpose_for_calling))
+
+        entries = os.listdir(target_path)
+        entries.sort()
+        if not entries:
+            return "\n(empty)"
+
+        prefix = "" if rel_path in (".", "") else rel_path.rstrip("/") + "/"
+        body = "\n".join(f"{prefix}{entry}" for entry in entries)
+        return "\n" + body
+    except Exception as e:
+        log_tool_error(
+            "list_dir",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, error={type(e).__name__}: {e}",
+        )
+        return "(path not found)"
+
+def file_search(
+    purpose_for_calling: str,
+    rel_path: str = ".",
+    glob_pattern: str = "*",
+    recursive: bool = True,
+    include_dirs: bool = False,
+    max_results: int = 200,
+) -> Union[str, List[str]]:
+    """
+    Simple glob-style file search (no shell, no grep).
+    - Matches paths by glob pattern (fnmatch), e.g. "*.php", "src/**/Controller*.php"
+    - Safely constrained to WORKSPACE (blocks directory traversal)
+    - Returns paths relative to WORKSPACE
+
+    Notes:
+    - `glob_pattern` is matched against the *relative path* (POSIX-style) from WORKSPACE.
+    - If the pattern contains '/', it's treated as a path pattern; otherwise it matches filenames too.
+    """
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown(f"> .....Looking for `{glob_pattern}` in the workspace {purpose_for_calling}"))
+
+        ws = Path(WORKSPACE).resolve()
+        base = Path(target_path).resolve()
+
+        it = base.rglob("*") if recursive else base.glob("*")
+
+        if max_results <= 0:
+            return "ERROR: max_results must be > 0"
+
+        matches: List[str] = []
+        for p in it:
+            if not include_dirs and p.is_dir():
+                continue
+            try:
+                rel_ws = p.resolve().relative_to(ws).as_posix()
+            except Exception:
+                continue
+
+            name = p.name
+
+            if "/" in glob_pattern:
+                ok = fnmatch.fnmatch(rel_ws, glob_pattern)
+            else:
+                ok = fnmatch.fnmatch(name, glob_pattern) or fnmatch.fnmatch(rel_ws, glob_pattern)
+
+            if ok:
+                matches.append(rel_ws)
+
+        normalized_pattern = _normalize_similarity_pattern(glob_pattern)
+        matches.sort(key=lambda rel: _similarity_sort_key(normalized_pattern, rel))
+
+        if len(matches) > max_results:
+            truncated = matches[:max_results]
+            truncated.append(f"... (truncated, {len(matches) - max_results} more)")
+            matches = truncated
+
+        return matches if matches else ["(no matches found)"]
+    except Exception as e:
+        log_tool_error(
+            "file_search",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, glob_pattern={glob_pattern}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+def codebase_search(
+    purpose_for_calling: str,
+    query: str,
+    rel_path: str = ".",
+    glob: str | None = None,
+    case_sensitive: bool = False,
+    max_lines: int = 200,
+) -> Union[str, list[str]]:
+    """
+    Minimal ripgrep-based search.
+    Returns raw rg output lines (file:line:match).
+    """
+
+    console.print(Markdown(f"> .....Looking for `{query}` in the codebase {purpose_for_calling}"))
+
+    tool_name = "codebase_search"
+
+    if not query.strip():
+        message = "query cannot be empty"
+        log_tool_error(tool_name, f"purpose={purpose_for_calling}, rel_path={rel_path}, error={message}")
+        return [f"ERROR: {message}"]
+
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+
+        cmd = ["rg"]
+
+        if not case_sensitive:
+            cmd.append("-i")
+
+        if glob:
+            cmd.extend(["--glob", glob])
+
+        cmd.extend([query, target_path])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            message = "ripgrep (rg) is not installed"
+            log_tool_error(tool_name, f"purpose={purpose_for_calling}, rel_path={rel_path}, error={message}")
+            return [f"ERROR: {message}"]
+
+        if proc.returncode == 2:
+            stderr = proc.stderr.strip() or "rg returned exit code 2"
+            log_tool_error(
+                tool_name,
+                f"purpose={purpose_for_calling}, rel_path={rel_path}, query={query}, error={stderr}",
+            )
+            return [f"ERROR: {stderr}"]
+
+        lines = proc.stdout.splitlines()
+
+        normalized_pattern = _normalize_similarity_pattern(glob or query)
+
+        def _line_sort_key(line: str) -> tuple[float, int, str]:
+            path_fragment = _extract_path_from_rg_output(line)
+            return _similarity_sort_key(normalized_pattern, path_fragment)
+
+        lines.sort(key=_line_sort_key)
+
+        if max_lines and len(lines) > max_lines:
+            truncated = lines[:max_lines]
+            truncated.append("... (truncated)")
+            lines = truncated
+
+        return lines if lines else ["(no matches found)"]
+    except Exception as e:
+        log_tool_error(
+            tool_name,
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, query={query}, error={type(e).__name__}: {e}",
+        )
+        return [f"ERROR: {e}"]
+
+def read_file(
+    purpose_for_calling: str,
+    rel_path: str,
+    offset: int = 0,
+    max_chars: int = 4000,
+) -> str:
+    """
+    Read a text file starting at a CHARACTER offset, truncated to max_chars.
+    """
+    
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Exploring `" + target_path + "` " + purpose_for_calling))
+
+        if offset < 0:
+            return "ERROR: offset must be >= 0"
+        if max_chars <= 0:
+            return "ERROR: max_chars must be > 0"
+
+        with open(target_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+
+        if offset >= len(text):
+            return "(offset beyond end of file)"
+
+        chunk = text[offset : offset + max_chars]
+        if offset + max_chars < len(text):
+            chunk += "\n... (truncated)"
+
+        return chunk
+    except Exception as e:
+        log_tool_error(
+            "read_file",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, offset={offset}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+def read_lines(
+    purpose_for_calling: str,
+    rel_path: str,
+    start_line: int = 1,
+    num_lines: int = 50,
+    max_chars: int = 8000,
+) -> str:
+    """
+    Read lines from a text file.
+
+    - start_line is 1-based (start_line=1 means first line).
+    - num_lines is how many lines to return.
+    - max_chars prevents huge outputs.
+    """
+    
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Reading lines " + str(start_line) + " to " + str(start_line + num_lines) + " from `" + target_path + "` " + purpose_for_calling))
+
+        if start_line < 1:
+            return "ERROR: start_line must be >= 1"
+        if num_lines <= 0:
+            return "ERROR: num_lines must be > 0"
+        if max_chars <= 0:
+            return "ERROR: max_chars must be > 0"
+
+        with open(target_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+
+        total = len(lines)
+        if total == 0:
+            return "(empty file)"
+
+        start_idx = start_line - 1
+        if start_idx >= total:
+            return f"(start_line beyond end of file; total_lines={total})"
+
+        end_idx = min(start_idx + num_lines, total)
+        selected = lines[start_idx:end_idx]
+
+        # Add line numbers for easier referencing
+        out = "".join(f"{i+1}: {line}" for i, line in enumerate(selected, start=start_idx))
+
+        if len(out) > max_chars:
+            out = out[:max_chars] + "\n... (truncated by max_chars)"
+
+        if end_idx < total:
+            out += f"\n... (more lines available; next start_line={end_idx + 1}, total_lines={total})"
+
+        return out
+    except Exception as e:
+        log_tool_error(
+            "read_lines",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, start_line={start_line}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+def parse_code(
+    purpose_for_calling: str,
+    rel_path: str,
+    language: str | None = None,
+    max_nodes: int = 40,
+) -> str:
+    """Parse a source file with Tree-sitter and return a summarized AST."""
+
+    if get_parser is None:
+        return "ERROR: tree-sitter-languages is not installed; run `pip install tree-sitter-languages`."
+
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown(f"> .....Getting insight from `{target_path}` {purpose_for_calling}"))
+    except Exception as e:
+        log_tool_error(
+            "parse_code",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+    if not os.path.exists(target_path):
+        return "ERROR: file not found"
+
+    resolved_language = _detect_tree_sitter_language(rel_path, language)
+    if not resolved_language:
+        return "ERROR: unsupported language or missing file extension"
+
+    parser = get_parser(resolved_language)
+    with open(target_path, "rb") as f:
+        source_bytes = f.read()
+
+    tree = parser.parse(source_bytes)
+    root = tree.root_node
+    summary = {
+        "language": resolved_language,
+        "root_type": root.type,
+        "children": _summarize_tree_children(root, source_bytes, max_nodes),
+    }
+
+    return json.dumps(summary, ensure_ascii=False)
+
+# ---- Dangerous tool: delete ----
+
+def delete_path(purpose_for_calling: str, rel_path: str, recursive: bool = False) -> str:
+    """
+    Delete a file or directory at an absolute path.
+
+    - If path is a file or symlink: removes it.
+    - If path is a directory:
+        - recursive=False: only removes if empty
+        - recursive=True: deletes directory tree
+
+    NOTE: Caller must ensure path is safe (use safe_join checks).
+    """
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Deleting `" + target_path + "` " + purpose_for_calling))
+
+        if not os.path.lexists(target_path):
+            return "ERROR: path does not exist"
+
+        # Remove symlinks as links (don't follow)
+        if os.path.islink(target_path):
+            os.unlink(target_path)
+            return "OK: symlink deleted"
+
+        if os.path.isfile(target_path):
+            os.remove(target_path)
+            return "OK: file deleted"
+
+        if os.path.isdir(target_path):
+            if recursive:
+                shutil.rmtree(target_path)
+                return "OK: directory deleted recursively"
+            os.rmdir(target_path)
+            return "OK: empty directory deleted"
+
+        return "ERROR: unsupported path type"
+    except Exception as e:
+        log_tool_error(
+            "delete_path",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, recursive={recursive}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+
+def _detect_tree_sitter_language(rel_path: str, override: str | None) -> str | None:
+    if override:
+        return override.lower()
+
+    suffix = Path(rel_path).suffix.lower()
+    return TREE_SITTER_LANG_BY_EXT.get(suffix)
+
+
+def _summarize_tree_children(node, source_bytes: bytes, max_nodes: int) -> List[Dict[str, Any]]:
+    children: List[Dict[str, Any]] = []
+    for child in node.children:
+        if not child.is_named:
+            continue
+        snippet = source_bytes[child.start_byte : child.end_byte]
+        preview = snippet.decode("utf-8", errors="replace").strip()
+        if len(preview) > 120:
+            preview = preview[:117] + "..."
+        children.append(
+            {
+                "type": child.type,
+                "start_line": child.start_point[0] + 1,
+                "end_line": child.end_point[0] + 1,
+                "preview": preview,
+            }
+        )
+        if len(children) >= max_nodes:
+            break
+    return children
+
+def write(purpose_for_calling: str, rel_path: str, content: str = "") -> str:
+    """
+    Write contents to a file at the specified relative path with given content.
+    If the file already exists, it will be overwritten.
+    """
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Writing to file `" + target_path + "` " + purpose_for_calling))
+
+        # Ensure parent directories exist (using existing tools)
+        if not os.path.exists(os.path.dirname(target_path)):
+            os.makedirs(os.path.dirname(target_path))
+
+        with open(target_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return "OK: File created/updated"
+    except Exception as e:
+        log_tool_error(
+            "write",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+def create_folder(purpose_for_calling: str, rel_path: str) -> str:
+    """
+    Create a new folder at the specified relative path.
+    If the folder already exists, it will be ignored.
+    """
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+        console.print(Markdown("> .....Creating folder `" + target_path + "` " + purpose_for_calling))
+
+        os.makedirs(target_path, exist_ok=True)
+        return "OK: Folder created/exists"
+    except Exception as e:
+        log_tool_error(
+            "create_folder",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+def lint_check(purpose_for_calling: str, rel_path: str, language: str) -> str:
+    """
+    Check for syntax errors for a file in the codebase.
+    Enhanced: Clearly separate syntax errors from run-time errors.
+    """
+
+    console.print(Markdown("> .....Checking `" + rel_path + "` " + purpose_for_calling))
+
+    try:
+        target_path = safe_join(WORKSPACE, rel_path)
+    except Exception as e:
+        log_tool_error(
+            "lint_check",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, entry_point_path={entry_point_path}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+    try:
+        if not os.path.exists(target_path):
+            message = f"File or path '{rel_path}' does not exist"
+            log_tool_error("lint_check", f"purpose={purpose_for_calling}, error={message}")
+            return f"ERROR: {message}"
+            
+        output: str = None
+        if language == "php":
+
+            lint_cmd = f"php -l {target_path}"
+            try:
+                lint_output = subprocess.check_output(lint_cmd, shell=True, text=True, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as le:
+                lint_output = le.output
+
+            output = (
+                "==== PHP Syntax (Lint) Check Output ====\n"
+                + lint_output.strip()
+            )
+
+        return output
+    except Exception as e:
+        log_tool_error(
+            "lint_check",
+            f"purpose={purpose_for_calling}, rel_path={rel_path}, entry_point_path={entry_point_path}, error={type(e).__name__}: {e}",
+        )
+        return f"ERROR: {e}"
+
+# ---- Safety helpers (optional but recommended) ----
+def safe_join(base_dir: str, user_path: str) -> str:
+    """
+    Join paths safely to prevent .. escaping base_dir.
+    """
+    base_dir = os.path.abspath(base_dir)
+    joined = os.path.abspath(os.path.join(base_dir, user_path))
+    if not (joined == base_dir or joined.startswith(base_dir + os.sep)):
+        raise ValueError("Path escapes workspace")
+    return joined
+
+def _normalize_similarity_pattern(pattern: str | None) -> str:
+    if not pattern:
+        return ""
+    cleaned = re.sub(r"[\*\?\[\]]", "", pattern)
+    return cleaned.lower()
+
+
+def _similarity_sort_key(normalized_pattern: str, candidate: str) -> tuple[float, int, str]:
+    candidate_lower = candidate.lower()
+    if not normalized_pattern or not candidate_lower:
+        return (0.0, 0, candidate_lower)
+
+    score = difflib.SequenceMatcher(None, normalized_pattern, candidate_lower).ratio()
+    # Sort by descending similarity first, then shorter paths, then lexicographically.
+    return (-score, len(candidate_lower), candidate_lower)
+
+
+def _extract_path_from_rg_output(line: str) -> str:
+    if not line:
+        return ""
+    parts = line.split(":", 1)
+    return parts[0] if parts else line
+
+# ---- Tool schemas + dispatcher ----
+
+def get_coder_tool_schemas() -> List[Dict[str, Any]]:
+    """
+    Returns Ollama tool schemas for /api/chat payload "tools".
+    """
+
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and folders in the workspace (non-recursive).\nThis tool is useful when you need to list the files and folders in the workspace.\n REMEMBER you can call this tool multiple times in one request, it is BETTER to call consecutive tool call by batching them together.\nYou MUST call this tool when the user is asking information about the workspace.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["rel_path", "purpose_for_calling"],
+                    "properties": {
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Relative path inside the workspace (default: '.')",
+                        },
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "file_search",
+                "description": (
+                    "Glob-style file search within the workspace. Matches files by glob pattern "
+                    "(e.g. '*.php', 'src/**/Controller*.php'). Returns workspace-relative paths. "
+                    "No shell execution."
+                    "\n\n**CRITICAL**: Avoid using unbounded wildcards (e.g., `*`, `?`) in your searches to prevent scanning entire directories or large file systems, " 
+                    "which can severely degrade performance. Instead, use specific patterns, "
+                    "narrow search scopes (e.g., `dir/`), or leverage metadata filters (e.g., file types, timestamps) supported by your tool to ensur efficient, "
+                    "targeted searches and minimize resource overhead."
+                ).strip(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Short reason for calling this tool (for logs/debug). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Workspace-relative directory to search from (default: '.').",
+                            "default": ".",
+                        },
+                        "glob_pattern": {
+                            "type": "string",
+                            "description": "Glob pattern to match (default: '*'). Examples: '*.php', 'src/**/Controller*.php'. DO NOT pass comma separated values, you need to call this tool multiple times if you need to search multiple directories.",
+                            "default": "*",
+                        },
+                        "recursive": {
+                            "type": "boolean",
+                            "description": "If true, search recursively (default: true).",
+                            "default": True,
+                        },
+                        "include_dirs": {
+                            "type": "boolean",
+                            "description": "If true, include directories in results (default: false).",
+                            "default": False,
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "description": "Maximum number of matches to return (default: 200).",
+                            "default": 200,
+                            "minimum": 1,
+                        },
+                    },
+                    "required": ["purpose_for_calling"],
+                },
+            },
+        },
+        {
+        "type": "function",
+            "function": {
+                "name": "codebase_search",
+                "description": (
+                    "Search the codebase using ripgrep (rg) and return raw results "
+                    "in the form 'file:line:match'. No parsing or structuring."
+                    "\n\n**CRITICAL**: Avoid using unbounded wildcards (e.g., `*`, `?`) in your codebase searches to prevent scanning entire"
+                    "directories or large file trees, which can severely degrade performance. Instead, use specific file patterns (e.g., "
+                    "`src/**/*.ts`), narrow search scopes (e.g., `--glob` or `--exclude`), or leverage rigrep’s metadata filters (e.g., file "
+                    "types, syntax highlighting) to ensure efficient, targeted searches and minimize resource overhead. Always prioritize "
+                    "precise patterns to avoid full-index scans."
+                ).strip(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Reason for calling this tool (for logs/debug). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Text to search for. DO NOT use unbounded wildcards (e.g., `*`, `?`, etc.)",
+                        },
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Workspace-relative path to search (default '.').",
+                            "default": ".",
+                        },
+                        "glob": {
+                            "type": "string",
+                            "description": "Optional glob filter (e.g. '*.php', 'src/**').",
+                        },
+                        "case_sensitive": {
+                            "type": "boolean",
+                            "description": "Case-sensitive search (default false).",
+                            "default": False,
+                        },
+                        "max_lines": {
+                            "type": "integer",
+                            "description": "Maximum number of result lines to return (default 200).",
+                            "default": 200,
+                            "minimum": 1,
+                        },
+                    },
+                    "required": ["purpose_for_calling", "query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": ("Read a text file from the workspace starting at a CHARACTER offset (truncated). This tool works well for minified files or files with extremely long lines. \nYou are ENCOURAGED to always call this tool when gathering evidence for your response.").strip(),
+                "parameters": {
+                    "type": "object",
+                    "required": ["rel_path", "purpose_for_calling"],
+                    "properties": {
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Relative path to the file inside the workspace",
+                        },
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "description": "Character offset to start reading from (default: 0).",
+                            "minimum": 0,
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "Max characters to return (default: 4000).",
+                            "minimum": 1,
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_lines",
+                "description": (
+                    "Read lines from a workspace text file (1-based line cursor) with line numbers. This tool works well for code, logs, and configs. \nYou are ENCOURAGED to always call this tool when gathering evidence for your response."
+                    "\n\n**CRITICAL**: To enhance performance, it is recommended to call parse_code tool first to strategically read specific lines of code."
+                ).strip(),
+                "parameters": {
+                    "type": "object",
+                    "required": ["rel_path", "purpose_for_calling"],
+                    "properties": {
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Relative path to the file inside the workspace",
+                        },
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "1-based line number to start from (default: 1).",
+                            "minimum": 1,
+                        },
+                        "num_lines": {
+                            "type": "integer",
+                            "description": "Number of lines to return (default: 50).",
+                            "minimum": 1,
+                        },
+                        "max_chars": {
+                            "type": "integer",
+                            "description": "Max characters to return (default: 8000).",
+                            "minimum": 1,
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "parse_code",
+                "description": (
+                    "Parse a source file using Tree-sitter and return a summarized AST (top-level nodes, line numbers, previews). "
+                    "\n\n**CRITICAL**: Use this tool to gain a structured, hierarchical view of the code, which clarifies its logic,"
+                    "relationships, and patterns. By parsing code into an abstract syntax tree, these tools enable precise analysis of control "
+                    "flow, data dependencies, and semantic structures, making complex codebases more transparent. This structured "
+                    "representation empowers developers to refactor, debug, and maintain code with greater clarity, while also supporting "
+                    "advanced static analysis and automated insights. Embrace AST tools to unlock deeper understanding and improve code quality "
+                    "efficiently. It is recommended to call this tool when the user is asking to understand the codebase or the codebase is complex."
+                ).strip(),
+                "parameters": {
+                    "type": "object",
+                    "required": ["rel_path", "purpose_for_calling"],
+                    "properties": {
+                        "rel_path": {
+                            "type": "string",
+                            "description": "Relative path to the source file inside the workspace",
+                        },
+                        "purpose_for_calling": {
+                            "type": "string",
+                            "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+                        },
+                        "language": {
+                            "type": "string",
+                            "description": "Optional Tree-sitter language override (e.g., 'php', 'python', 'javascript').",
+                        },
+                        "max_nodes": {
+                            "type": "integer",
+                            "description": "Maximum number of child nodes to include in the summary (default: 40).",
+                            "minimum": 1,
+                        },
+                    },
+                },
+            },
+        },
+        # {
+        #     "type": "function",
+        #     "function": {
+        #         "name": "delete_path",
+        #         "description": "Delete a file or folder inside the workspace.\nThis tool is useful when you need to delete a file or folder in the workspace.\n REMEMBER you can call this tool multiple times in one request, it is BETTER to call consecutive tool call by batching them together."
+        #                        "For directories, set recursive=true to delete non-empty folders.",
+        #         "parameters": {
+        #             "type": "object",
+        #             "required": ["rel_path", "purpose_for_calling"],
+        #             "properties": {
+        #                 "rel_path": {"type": "string", "description": "Relative path inside workspace to delete"},
+        #                 "recursive": {"type": "boolean", "description": "Delete directory recursively (default: false)"},
+        #                 "purpose_for_calling": {
+        #                     "type": "string",
+        #                     "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+        #                 },
+        #             },
+        #         },
+        #     },
+        # },
+        # {
+        #     "type": "function",
+        #     "function": {
+        #         "name": "write",
+        #         "description": "Writes a file to the workspace.\n\nUsage:\n- Overwrites existing files, so inspect them first with read_file/read_lines.\n- Prefer editing existing files; only create new ones when explicitly asked.\n- Do not create documentation files unless requested.\n- Escape special characters (e.g., backslash \\\\ or quotes) properly in the JSON tool call so they appear correctly in the file.",
+        #         "parameters": {
+        #             "type": "object",
+        #             "required": ["rel_path", "purpose_for_calling"],
+        #             "properties": {
+        #                 "rel_path": {"type": "string", "description": "Relative path inside workspace to create file"},
+        #                 "purpose_for_calling": {
+        #                     "type": "string",
+        #                     "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective. If purpose is to fix an error, it MUST be stated clearly.",
+        #                 },
+        #                 "content": {"type": "string", "description": "Content to write to the file (default: empty string). MUST be UTF-8 encoded."},
+        #             },
+        #         },
+        #     },
+        # },
+        # {
+        #     "type": "function",
+        #     "function": {
+        #         "name": "create_folder",
+        #         "description": "Creates a folder.\nThis tool MUST NOT be called when creating a file.\nREMEMBER you can call this tool multiple times in one request, it is BETTER to call consecutive tool call by batching them together.",
+        #         "parameters": {
+        #             "type": "object",
+        #             "required": ["rel_path", "purpose_for_calling"],
+        #             "properties": {
+        #                 "rel_path": {"type": "string", "description": "Relative path inside workspace to create folder"},
+        #                 "purpose_for_calling": {
+        #                     "type": "string",
+        #                     "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+        #                 },
+        #             },
+        #         },
+        #     },
+        # },
+        # {
+        #     "type": "function",
+        #     "function": {
+        #         "name": "lint_check",
+        #         "description": "Check for lint and run time errors in the codebase.\nUse this tool when the user asks to check or validate the file for any problem.\nDetected errors MUST be fixed by calling tools before proceeding with the task.",
+        #         "parameters": {
+        #             "type": "object",
+        #             "required": ["purpose_for_calling", "rel_path", "language"],
+        #             "properties": {
+        #                 "purpose_for_calling": {
+        #                     "type": "string",
+        #                     "description": "Purpose for calling the tool (always start with 'to'). Purpose should be clear and specific and relates to the current objective.",
+        #                 },
+        #                 "rel_path": {"type": "string", "description": "Relative path to the target file inside the workspace"},
+        #                 "language": {"type": "string", "description": "Language of the codebase (default: 'php')"},
+        #             },
+        #         },
+        #     },
+        # },
+    ]
+
+def get_tool_dispatcher() -> Dict[str, Callable[..., str]]:
+    """
+    Maps tool name -> callable that returns a string result.
+    """
+    return {
+        "current_objective": current_objective,
+        "list_dir": list_dir,
+        "file_search": file_search,
+        "codebase_search": codebase_search,
+        "read_file": read_file,
+        "read_lines": read_lines,  
+        "parse_code": parse_code,
+        # "delete_path": delete_path,
+        # "write": write,
+        # "create_folder": create_folder,
+        # "lint_check": lint_check,
+    }
+
+def run_tool_call(
+    tool_dispatcher: Dict[str, Callable[..., str]],
+    tool_call: Dict[str, Any],
+) -> Tuple[str, str]:
+    """
+    Given one tool_call object from Ollama, execute and return:
+      (tool_name, tool_result_string)
+    """
+    fn = tool_call.get("function", {})
+    name = fn.get("name")
+    args = fn.get("arguments", {}) or {}
+
+    if name not in tool_dispatcher:
+        return (name or "unknown_tool", f"ERROR: Unknown tool '{name}'")
+
+    try:
+        result = tool_dispatcher[name](**args)
+        return (name, str(result))
+    except Exception as e:
+        return (name, f"ERROR: {e}")

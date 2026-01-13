@@ -1,0 +1,6 @@
+ollama>=0.1.0
+requests>=2.25.0
+tree-sitter-languages>=1.10.2
+# Keep tree-sitter pinned to 0.20.x because 0.25+ removes the Language(path, name)
+# constructor that tree-sitter-languages relies on.
+tree-sitter==0.20.4
